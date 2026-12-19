@@ -1,0 +1,88 @@
+name: 全量同步 dsh-purge
+
+on:
+  workflow_dispatch: # 允许手动触发
+  schedule: 
+    - cron: '0 */12 * * *' # 每 12 小时自动运行一次
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    # 全量同步非常耗时，将超时限制提升到 6 小时（GitHub 最大值）
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout your fork
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.MY_GIT_TOKEN }}
+          fetch-depth: 0
+
+      - name: Hard Sync Code and ALL Tags
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+          
+          # 👇 关键优化：调大 Git 的 HTTP 缓冲区（500MB），防止推送海量 Tags 时报错
+          git config --global http.postBuffer 524288000
+          
+          cp .github/workflows/auto-sync.yml /tmp/auto-sync.yml
+          
+          git remote add upstream https://github.com/kingcharleslzy-ai/dsh-purge.git
+          
+          # 拉取上游的 master 分支以及所有 Tags
+          git fetch upstream master --tags --force
+          
+          git reset --hard upstream/master
+          
+          mkdir -p .github/workflows
+          cp /tmp/auto-sync.yml .github/workflows/auto-sync.yml
+          git add .github/workflows/auto-sync.yml
+          git commit -m "chore: keep auto-sync workflow [skip ci]" || true
+          
+          # 推送代码
+          git push origin master --force
+          
+          # 全量推送所有历史 Tags
+          echo "开始推送所有 Tags..."
+          git push origin --tags --force
+
+      - name: Sync ALL Releases
+        env:
+          GH_TOKEN: ${{ secrets.MY_GIT_TOKEN }}
+          UPSTREAM_REPO: kingcharleslzy-ai/dsh-purge
+          TARGET_REPO: ${{ github.repository }}
+        run: |
+          echo "开始拉取上游所有 Release 列表..."
+          # 获取所有 Tag，反转顺序（从旧到新，确保 Latest 最后生成）
+          TAGS=$(gh api repos/$UPSTREAM_REPO/releases --paginate | jq -r '.[].tag_name' | tac)
+          
+          for TAG in $TAGS; do
+            if gh release view "$TAG" --repo $TARGET_REPO >/dev/null 2>&1; then
+              echo "✅ 本地已存在 $TAG，跳过。"
+              continue
+            fi
+            
+            echo "⏳ 正在全量同步 $TAG ..."
+            TITLE=$(gh api repos/$UPSTREAM_REPO/releases/tags/$TAG --jq '.name' || echo "$TAG")
+            BODY=$(gh api repos/$UPSTREAM_REPO/releases/tags/$TAG --jq '.body' || echo "同步自上游")
+            
+            mkdir -p "./assets/$TAG"
+            # 下载附件（静默处理无附件的 Release）
+            gh release download "$TAG" --repo $UPSTREAM_REPO --dir "./assets/$TAG" 2>/dev/null || true
+            
+            if [ -z "$(ls -A ./assets/$TAG 2>/dev/null)" ]; then
+              # 因为前面已经把 Tags 全拉下来了，这里可以安全使用 --verify-tag
+              gh release create "$TAG" --repo $TARGET_REPO --title "$TITLE" --notes "$BODY" --verify-tag
+            else
+              gh release create "$TAG" --repo $TARGET_REPO --title "$TITLE" --notes "$BODY" ./assets/$TAG/* --verify-tag
+            fi
+          done
+          
+          # 强制校准 Latest 标签
+          UPSTREAM_LATEST=$(gh api repos/$UPSTREAM_REPO/releases/latest --jq '.tag_name')
+          gh release edit "$UPSTREAM_LATEST" --repo $TARGET_REPO --latest
+          echo "🎉 所有代码、Tags 和 Releases 全量同步完毕！"
